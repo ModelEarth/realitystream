@@ -1339,6 +1339,66 @@ def upload_reports(report_dir, repo=None, branch="main", year=None, subfolder=No
     return remote_dir
 
 
+def sync_folder(local_dir, repo=None, branch="main", remote_dir="", message=None, token=None, create_branch=True):
+    """Commit every file in local_dir directly to a GitHub repo/branch without running ML.
+    If branch does not exist and create_branch is True, creates it from the repo's default branch."""
+    if not os.path.isdir(local_dir):
+        raise FileNotFoundError(f"Folder not found: {local_dir}")
+    repo = repo or reports_repo()
+    token = token or require_env("GITHUB_REPORTS_TOKEN")
+    api = f"https://api.github.com/repos/{repo}"
+    headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}
+
+    def call(method, url, **kw):
+        resp = requests.request(method, url, headers=headers, timeout=60, **kw)
+        resp.raise_for_status()
+        return resp.json()
+
+    ref_resp = requests.get(f"{api}/git/refs/heads/{branch}", headers=headers, timeout=60)
+    if ref_resp.status_code == 404 and create_branch:
+        default_branch = call("GET", api)["default_branch"]
+        default_sha = call("GET", f"{api}/git/refs/heads/{default_branch}")["object"]["sha"]
+        call("POST", f"{api}/git/refs", json={"ref": f"refs/heads/{branch}", "sha": default_sha})
+        head_sha = default_sha
+        print(f"[SYNC] Created branch '{branch}' from '{default_branch}'")
+    else:
+        ref_resp.raise_for_status()
+        head_sha = ref_resp.json()["object"]["sha"]
+
+    base_tree = call("GET", f"{api}/git/commits/{head_sha}")["tree"]["sha"]
+    tree = []
+    prefix = remote_dir.strip("/")
+    for path in sorted(Path(local_dir).glob("**/*")):
+        if path.is_file():
+            data = path.read_bytes()
+            try:
+                entry = {"content": data.decode("utf-8")}
+            except UnicodeDecodeError:  # Binary files (images, 3D assets, etc.) go up as base64 blobs
+                blob = call("POST", f"{api}/git/blobs",
+                            json={"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"})
+                entry = {"sha": blob["sha"]}
+            rel_path = path.relative_to(local_dir).as_posix()
+            remote_path = f"{prefix}/{rel_path}" if prefix else rel_path
+            tree.append({"path": remote_path, "mode": "100644", "type": "blob", **entry})
+
+    if not tree:
+        print(f"[SYNC] No files found in {local_dir}")
+        return None
+
+    commit_msg = message or f"Sync {len(tree)} files from {Path(local_dir).name}"
+    new_tree = call("POST", f"{api}/git/trees", json={"base_tree": base_tree, "tree": tree})["sha"]
+    commit = call("POST", f"{api}/git/commits",
+                  json={"message": commit_msg, "tree": new_tree, "parents": [head_sha]})["sha"]
+    call("PATCH", f"{api}/git/refs/heads/{branch}", json={"sha": commit})
+    target_url = f"https://github.com/{repo}/tree/{branch}" + (f"/{prefix}" if prefix else "")
+    print(f"[SYNC] {len(tree)} files -> {target_url}")
+    return target_url
+
+
+
+
+
+
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
@@ -1718,7 +1778,7 @@ def run_pipeline(yaml_path, report_dir="report", upload=False, n_iter=None, smot
     if cv is not None:
         summary["cv"] = cv
     return summary
-
+    
 
 def main():
     parser = argparse.ArgumentParser(description="Run RealityStream models from a parameters.yaml",
@@ -1728,10 +1788,31 @@ def main():
                              "entry of parameters/parameter-paths.csv, as in the colab)")
     parser.add_argument("--report-dir", default="report", help="output folder (default: report)")
     parser.add_argument("--upload", action="store_true", help="push the report folder to modelearth/reports")
+    parser.add_argument("--sync-only", action="store_true",
+                        help="bypass ML and sync --report-dir directly to GitHub")
+    parser.add_argument("--repo", help="target GitHub repo owner/name for --sync-only (e.g. Meet-Yash/project-branches)")
+    parser.add_argument("--branch", default="main", help="target branch name for --sync-only (default: main)")
+    parser.add_argument("--remote-dir", default="", help="subfolder path inside the branch (default: repo root)")
+    parser.add_argument("--message", help="custom commit message for --sync-only")
     parser.add_argument("--n-iter", type=int, help="RandomizedSearchCV iterations for xgboost/mlp "
                                                    "(default: search.n_iter in the YAML, else 20)")
     parser.add_argument("--smote", choices=["0", "1"], help="0 = only without SMOTE, 1 = only with SMOTE (default: both)")
     args = parser.parse_args()
+
+    if args.sync_only:
+        try:
+            sync_folder(
+                args.report_dir,
+                repo=args.repo,
+                branch=args.branch,
+                remote_dir=args.remote_dir,
+                message=args.message,
+            )
+        except MissingKey as exc:
+            print(f"\n[KEY] {exc}")
+            sys.exit(2)
+        return
+
     smote = None if args.smote is None else args.smote == "1"
     try:
         summary = run_pipeline(args.yaml, args.report_dir, args.upload, args.n_iter, smote=smote)
