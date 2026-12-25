@@ -143,3 +143,106 @@ def test_unstreamed_run_and_errors_keep_their_status(monkeypatch):
     lines = client.post("/run?stream=1", data=YAML, headers={"X-API-Key": PASSPHRASE}).get_data(as_text=True)
     last = json.loads(lines.strip().splitlines()[-1])
     assert last["status"] == "missing_key" and last["http_status"] == 400
+
+
+def _sharing_client(monkeypatch):
+    """A client whose runs write a report file, and the calls that reach share_report."""
+    client, _ = _client(monkeypatch)
+    monkeypatch.setattr(main, "_runs", {})
+    real = rm.get_env
+    monkeypatch.setattr(rm, "get_env", lambda name, default=None: "service-token" if name == "GITHUB_REPORTS_TOKEN" else real(name, default))
+
+    def pipeline(path, report_dir, **kw):
+        with open(os.path.join(report_dir, "README.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Report")
+        return {"folder": "t", "report_dir": report_dir}
+
+    monkeypatch.setattr(rm, "run_pipeline", pipeline)
+    shared = []
+    monkeypatch.setattr(rm, "share_report", lambda folder, name, repo, token:
+                        shared.append((os.listdir(folder), name, repo, token)) or {"view_url": "https://me.github.io/reports/x/"})
+    return client, shared
+
+
+def _run(client):
+    return client.post("/run", data=YAML, headers={"X-API-Key": PASSPHRASE}).get_json()
+
+
+def test_share_sends_a_finished_run_with_the_browsers_token(monkeypatch):
+    client, shared = _sharing_client(monkeypatch)
+    run = _run(client)
+    assert "report" not in run and "report_dir" not in run  # The server's folder isn't shown to callers
+    body = {"run_id": run["run_id"], "repo": "me/reports"}
+    resp = client.post("/share", json=body, headers={"X-GitHub-Token": "mine"})
+    assert resp.status_code == 200 and resp.get_json()["view_url"] == "https://me.github.io/reports/x/"
+    assert shared == [(["README.md"], run["report_name"], "me/reports", "mine")]
+    # The service's own token is never used
+    assert client.post("/share", json=body).status_code == 400
+    assert len(shared) == 1
+
+
+def test_share_refuses_bad_repos_and_unknown_runs(monkeypatch):
+    client, shared = _sharing_client(monkeypatch)
+    run_id = _run(client)["run_id"]
+    headers = {"X-GitHub-Token": "mine"}
+    for repo in ("", "me", "me/..", "me/a/b", "me/reports/../../other/repo", "me/re ports", "me/reports?x", "me/reports\n"):
+        assert client.post("/share", json={"run_id": run_id, "repo": repo}, headers=headers).status_code == 400, repo
+    assert client.post("/share", json={"run_id": "nope", "repo": "me/reports"}, headers=headers).status_code == 404
+    assert client.post("/share", data="[1]", content_type="application/json", headers=headers).status_code == 400
+    assert shared == []
+
+
+def test_share_explains_what_github_refused(monkeypatch):
+    client, _ = _sharing_client(monkeypatch)
+    run_id = _run(client)["run_id"]
+
+    def ask():
+        return client.post("/share", json={"run_id": run_id, "repo": "me/reports"}, headers={"X-GitHub-Token": "mine"})
+
+    def refuse(exc):
+        def share_report(*args):
+            raise exc
+        monkeypatch.setattr(rm, "share_report", share_report)
+
+    refuse(rm.ShareError("me/reports isn't a fork"))
+    assert ask().status_code == 400 and ask().get_json()["message"] == "me/reports isn't a fork"
+    denied = rm.requests.Response()
+    denied.status_code = 403
+    refuse(rm.requests.HTTPError("403", response=denied))
+    assert ask().status_code == 502 and "can't write to me/reports" in ask().get_json()["message"]
+
+
+def test_temporary_reports_are_limited_and_failed_runs_leave_none(monkeypatch):
+    client, _ = _sharing_client(monkeypatch)
+    monkeypatch.setattr(main, "REPORTS_KEPT", 2)
+    runs = [_run(client)["run_id"] for _ in range(3)]
+    folders = [main._runs[run_id].get("report_dir") for run_id in runs]
+    assert folders[0] is None and all(os.path.isdir(folder) for folder in folders[1:])
+    made = []
+    real_mkdtemp = main.tempfile.mkdtemp
+    monkeypatch.setattr(main.tempfile, "mkdtemp", lambda *a, **k: made.append(real_mkdtemp(*a, **k)) or made[-1])
+
+    def fail(*args, **kw):
+        raise RuntimeError("no data")
+
+    monkeypatch.setattr(rm, "run_pipeline", fail)
+    assert _run(client)["status"] == "error"
+    assert made and not any(os.path.exists(folder) for folder in made)
+    for job in main._runs.values():
+        main.drop_report(job)
+
+
+def test_local_reports_are_never_deleted(monkeypatch, tmp_path):
+    folder = tmp_path / "report"
+    folder.mkdir()
+    main.drop_report({"report_dir": str(folder), "temporary": False})
+    assert folder.is_dir()
+
+
+def test_cors_allows_local_names_only(monkeypatch):
+    client, _ = _client(monkeypatch)
+    for origin, allowed in [("https://model.earth", True), ("http://cloudroot.localhost", True), ("http://localhost:3701", True),
+                            ("http://127.0.0.1:8887", True), ("http://localhost.example.com", False),
+                            ("http://evil.com/.localhost", False), ("https://example.com", False)]:
+        sent = client.get("/health", headers={"Origin": origin}).headers.get("Access-Control-Allow-Origin")
+        assert sent == (origin if allowed else None), origin

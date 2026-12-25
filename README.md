@@ -127,7 +127,7 @@ Each model in the run summary lists its `params_used`, including the values the 
 
 Settings are read one name at a time: first from the environment, then from the OS credential store (see [api/keystore.md](api/keystore.md)), then from the env file named by `automation/paths.yaml` in the [webroot](https://model.earth/webroot). The whole file is never loaded.
 
-- `GITHUB_REPORTS_TOKEN` for `--upload` (GitHub token with write access to the reports repo)
+- `GITHUB_REPORTS_TOKEN` for `--upload` (GitHub token with write access to the reports repo) and `--sync-only` (write access to the `--repo` you name)
 - `GITHUB_REPORTS_REPO` (default `modelearth/reports`) and `GITHUB_REPORTS_SITE` (default `https://model.earth/reports/`), to push somewhere else, for example your own fork while testing
 - `DATACOMMONS_API_KEY` for parameter files that use `dcid`, and for the canopy data pull in [tree-canopy](https://github.com/ModelEarth/tree-canopy/blob/main/pipeline/canopy-process.py) (request one at [apikeys.datacommons.org](https://apikeys.datacommons.org/))
 - `ENABLE_GPU=true` to use cuML models when RAPIDS is installed (falls back to scikit-learn otherwise)
@@ -147,6 +147,23 @@ Fork [modelearth/reports](https://github.com/ModelEarth/reports), then:
     GITHUB_REPORTS_REPO=<you>/reports GITHUB_REPORTS_SITE=https://<you>.github.io/reports/       python api/run_models.py parameters/parameters.yaml --upload
 
 The run prints the folder it pushed, `<year>/run-<timestamp>/`, under your fork. Nothing reaches modelearth/reports until you drop the two variables.
+
+### Reviewing a report or folder on your fork
+
+For a model report, no command is needed: run a model on [Run Models](https://model.earth/realitystream/models/), then use **Share for review** below the settings. It checks your fork, sends the report there and links to its github.io address and to a pull request. For any other folder, use the command here.
+
+`--sync-only` pushes any folder, such as a report or a project's images and 3D files, to your fork of [modelearth/reports](https://github.com/ModelEarth/reports) or another repo, so others can review it on your fork's website. No models run and no branches are created: the files go to the fork's default branch.
+
+1. Fork the repo on GitHub, then turn on GitHub Pages for its default branch under **Settings > Pages**. Our pages load shared files from `/localsite/`, so fork [localsite](https://github.com/ModelEarth/localsite) and turn on Pages there too.
+2. From the webroot, push the folder. `GITHUB_REPORTS_TOKEN` needs write access to the fork:
+
+       env/bin/python realitystream/api/run_models.py --sync-only --report-dir my-folder --repo <useraccount>/reports --remote-dir my-folder
+
+3. Open the link it prints, `https://<useraccount>.github.io/reports/my-folder/`. When the review is done, send the change on with a pull request from your fork.
+
+- `--repo` is required. Naming a modelearth repo instead of a fork publishes to the live site. `--remote-dir` is the folder in the repo (default: its root), and `--message` sets the commit message.
+- Hidden files and folders (such as `.env` and `.git`), `*.env` files and links are left out, and listed when it runs. Every other file is pushed, so check the folder first.
+- Files are added and updated, never deleted: remove a file you've deleted or renamed locally on GitHub too. When nothing has changed, no commit is made.
 
 ### Cloud Run
 

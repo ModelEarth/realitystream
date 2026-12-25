@@ -17,6 +17,7 @@ Usage:
     python api/run_models.py parameters/parameters.yaml
     python api/run_models.py parameters/parameters-blinks.yaml --upload
     python api/run_models.py https://raw.githubusercontent.com/.../parameters.yaml
+    python api/run_models.py --sync-only --report-dir my-folder --repo owner/name --remote-dir my-folder
 
 Settings (GITHUB_REPORTS_TOKEN, DATACOMMONS_API_KEY, ENABLE_GPU) are read one
 name at a time from the environment, then from the env file named by
@@ -129,19 +130,21 @@ def reports_repo():
     return get_env("GITHUB_REPORTS_REPO") or REPORTS_REPO
 
 
-def reports_site(repo=None):
-    """The web address the reports repo is served at, ending in /: GITHUB_REPORTS_SITE, else model.earth
-    for modelearth, else the owner's GitHub Pages ({owner}.github.io/{name}/)."""
-    repo = repo or reports_repo()
-    site = get_env("GITHUB_REPORTS_SITE")
-    if site:
-        return site.rstrip("/") + "/"
+def pages_site(repo):
+    """A repo's website address, ending in /: model.earth for modelearth, else the owner's GitHub Pages
+    ({owner}.github.io/{name}/)."""
     owner, name = repo.split("/", 1)
     if owner.lower() == "modelearth":
         return f"https://model.earth/{name}/"
     if name.lower() == f"{owner.lower()}.github.io":
         return f"https://{name.lower()}/"
     return f"https://{owner.lower()}.github.io/{name}/"
+
+
+def reports_site(repo=None):
+    """The web address the reports repo is served at, ending in /: GITHUB_REPORTS_SITE, else pages_site()."""
+    site = get_env("GITHUB_REPORTS_SITE")
+    return site.rstrip("/") + "/" if site else pages_site(repo or reports_repo())
 
 
 _RUN_WARNINGS = contextvars.ContextVar("run_warnings", default=None)  # Per thread, as gunicorn runs 4
@@ -1301,6 +1304,45 @@ def write_file_list(report_dir):
         json.dump({"files": files}, fh, indent=2)
 
 
+def _github_call(method, url, token, **kw):
+    """GitHub's JSON answer; raises requests.HTTPError when it refuses."""
+    headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}
+    resp = requests.request(method, url, headers=headers, timeout=60, **kw)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _commit_files(files, repo, token, message, branch, remote_dir=""):
+    """Commit files, a list of (local Path, path in remote_dir), to an existing branch of a GitHub repo in one
+    commit. Returns whether a commit was made: there is none when GitHub already has the same files."""
+    api = f"https://api.github.com/repos/{repo}"
+
+    def call(method, url, **kw):
+        return _github_call(method, url, token, **kw)
+
+    # git/ref, not git/refs, which also answers with a list of branches starting with the name
+    head_sha = call("GET", f"{api}/git/ref/heads/{branch}")["object"]["sha"]
+    base_tree = call("GET", f"{api}/git/commits/{head_sha}")["tree"]["sha"]
+    prefix = f"{remote_dir.strip('/')}/" if remote_dir.strip("/") else ""
+    tree = []
+    for path, name in files:
+        data = path.read_bytes()
+        try:
+            entry = {"content": data.decode("utf-8")}
+        except UnicodeDecodeError:  # Charts and other binary files go up as base64 blobs
+            blob = call("POST", f"{api}/git/blobs",
+                        json={"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"})
+            entry = {"sha": blob["sha"]}
+        tree.append({"path": prefix + name, "mode": "100644", "type": "blob", **entry})
+    new_tree = call("POST", f"{api}/git/trees", json={"base_tree": base_tree, "tree": tree})["sha"]
+    if new_tree == base_tree:
+        return False
+    commit = call("POST", f"{api}/git/commits",
+                  json={"message": message, "tree": new_tree, "parents": [head_sha]})["sha"]
+    call("PATCH", f"{api}/git/refs/heads/{branch}", json={"sha": commit})
+    return True
+
+
 def upload_reports(report_dir, repo=None, branch="main", year=None, subfolder=None, token=None):
     """Commit every file in report_dir to {year}/{subfolder}/ in the reports repo. Returns that path."""
     repo = repo or reports_repo()
@@ -1309,94 +1351,65 @@ def upload_reports(report_dir, repo=None, branch="main", year=None, subfolder=No
     year = year or default_year
     subfolder = subfolder or default_subfolder
     remote_dir = f"{year}/{subfolder}"
-    api = f"https://api.github.com/repos/{repo}"
-    headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}
-
-    def call(method, url, **kw):
-        resp = requests.request(method, url, headers=headers, timeout=60, **kw)
-        resp.raise_for_status()
-        return resp.json()
-
-    head_sha = call("GET", f"{api}/git/refs/heads/{branch}")["object"]["sha"]
-    base_tree = call("GET", f"{api}/git/commits/{head_sha}")["tree"]["sha"]
-    tree = []
-    for path in sorted(Path(report_dir).glob("**/*")):
-        if path.is_file():
-            data = path.read_bytes()
-            try:
-                entry = {"content": data.decode("utf-8")}
-            except UnicodeDecodeError:  # Charts and other binary files go up as base64 blobs
-                blob = call("POST", f"{api}/git/blobs",
-                            json={"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"})
-                entry = {"sha": blob["sha"]}
-            tree.append({"path": f"{remote_dir}/{path.relative_to(report_dir).as_posix()}",
-                         "mode": "100644", "type": "blob", **entry})
-    new_tree = call("POST", f"{api}/git/trees", json={"base_tree": base_tree, "tree": tree})["sha"]
-    commit = call("POST", f"{api}/git/commits",
-                  json={"message": f"Run Models report {subfolder}", "tree": new_tree, "parents": [head_sha]})["sha"]
-    call("PATCH", f"{api}/git/refs/heads/{branch}", json={"sha": commit})
-    print(f"[UPLOAD] {len(tree)} files -> https://github.com/{repo}/tree/{branch}/{remote_dir}")
+    files = [(path, path.relative_to(report_dir).as_posix())
+             for path in sorted(Path(report_dir).glob("**/*")) if path.is_file()]
+    _commit_files(files, repo, token, f"Run Models report {subfolder}", branch, remote_dir)
+    print(f"[UPLOAD] {len(files)} files -> https://github.com/{repo}/tree/{branch}/{remote_dir}")
     return remote_dir
 
 
-def sync_folder(local_dir, repo=None, branch="main", remote_dir="", message=None, token=None, create_branch=True):
-    """Commit every file in local_dir directly to a GitHub repo/branch without running ML.
-    If branch does not exist and create_branch is True, creates it from the repo's default branch."""
+def sync_files(local_dir):
+    """The files sync_folder pushes, as (Path, path in local_dir), and the paths it leaves out: hidden files
+    and folders (.env, .git), *.env files, and links, which can lead outside the folder."""
+    files, skipped = [], []
+    for folder, dirs, names in os.walk(local_dir):
+        here = Path(folder)
+        kept = []
+        for name in sorted(dirs):
+            if name.startswith(".") or (here / name).is_symlink():
+                skipped.append((here / name).relative_to(local_dir).as_posix() + "/")
+            else:
+                kept.append(name)
+        dirs[:] = kept  # os.walk doesn't enter the folders left out
+        for name in sorted(names):
+            path = here / name
+            rel = path.relative_to(local_dir).as_posix()
+            if name.startswith(".") or name.lower().endswith(".env") or path.is_symlink():
+                skipped.append(rel)
+            else:
+                files.append((path, rel))
+    return files, skipped
+
+
+def sync_folder(local_dir, repo, remote_dir="", message=None, token=None):
+    """Commit a folder's files to a GitHub repo's default branch without running models, such as your fork of the
+    reports repo, to review them on its GitHub Pages. Returns the folder's address there, its GitHub URL when the
+    repo has no Pages, or None when there are no files to push. Files are added and updated, never deleted.
+    sync_files() says what's left out."""
     if not os.path.isdir(local_dir):
         raise FileNotFoundError(f"Folder not found: {local_dir}")
-    repo = repo or reports_repo()
+    if not repo:  # No fallback to the reports repo, where the files would land in its root
+        raise ValueError("sync_folder needs a repo (owner/name)")
     token = token or require_env("GITHUB_REPORTS_TOKEN")
-    api = f"https://api.github.com/repos/{repo}"
-    headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}
-
-    def call(method, url, **kw):
-        resp = requests.request(method, url, headers=headers, timeout=60, **kw)
-        resp.raise_for_status()
-        return resp.json()
-
-    ref_resp = requests.get(f"{api}/git/refs/heads/{branch}", headers=headers, timeout=60)
-    if ref_resp.status_code == 404 and create_branch:
-        default_branch = call("GET", api)["default_branch"]
-        default_sha = call("GET", f"{api}/git/refs/heads/{default_branch}")["object"]["sha"]
-        call("POST", f"{api}/git/refs", json={"ref": f"refs/heads/{branch}", "sha": default_sha})
-        head_sha = default_sha
-        print(f"[SYNC] Created branch '{branch}' from '{default_branch}'")
-    else:
-        ref_resp.raise_for_status()
-        head_sha = ref_resp.json()["object"]["sha"]
-
-    base_tree = call("GET", f"{api}/git/commits/{head_sha}")["tree"]["sha"]
-    tree = []
-    prefix = remote_dir.strip("/")
-    for path in sorted(Path(local_dir).glob("**/*")):
-        if path.is_file():
-            data = path.read_bytes()
-            try:
-                entry = {"content": data.decode("utf-8")}
-            except UnicodeDecodeError:  # Binary files (images, 3D assets, etc.) go up as base64 blobs
-                blob = call("POST", f"{api}/git/blobs",
-                            json={"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"})
-                entry = {"sha": blob["sha"]}
-            rel_path = path.relative_to(local_dir).as_posix()
-            remote_path = f"{prefix}/{rel_path}" if prefix else rel_path
-            tree.append({"path": remote_path, "mode": "100644", "type": "blob", **entry})
-
-    if not tree:
-        print(f"[SYNC] No files found in {local_dir}")
+    files, skipped = sync_files(local_dir)
+    if skipped:
+        print(f"[SYNC] Left out (hidden, .env or link): {', '.join(skipped)}")
+    if not files:
+        print(f"[SYNC] No files to push in {local_dir}")
         return None
-
-    commit_msg = message or f"Sync {len(tree)} files from {Path(local_dir).name}"
-    new_tree = call("POST", f"{api}/git/trees", json={"base_tree": base_tree, "tree": tree})["sha"]
-    commit = call("POST", f"{api}/git/commits",
-                  json={"message": commit_msg, "tree": new_tree, "parents": [head_sha]})["sha"]
-    call("PATCH", f"{api}/git/refs/heads/{branch}", json={"sha": commit})
-    target_url = f"https://github.com/{repo}/tree/{branch}" + (f"/{prefix}" if prefix else "")
-    print(f"[SYNC] {len(tree)} files -> {target_url}")
-    return target_url
-
-
-
-
+    message = message or f"Sync {len(files)} files from {Path(local_dir).resolve().name}"
+    info = _github_call("GET", f"https://api.github.com/repos/{repo}", token)
+    branch, prefix = info["default_branch"], remote_dir.strip("/")
+    changed = _commit_files(files, repo, token, message, branch, prefix)
+    url = f"https://github.com/{repo}/tree/{branch}" + (f"/{prefix}" if prefix else "")
+    print(f"[SYNC] {len(files)} files -> {url}" if changed else f"[SYNC] Already up to date: {url}")
+    if not info.get("has_pages"):
+        print(f"[SYNC] To review it as a website, turn on GitHub Pages for the {branch} branch: "
+              f"https://github.com/{repo}/settings/pages")
+        return url
+    view_url = pages_site(repo) + (f"{prefix}/" if prefix else "")
+    print(f"[SYNC] Review at {view_url}" + (" (GitHub Pages can take a few minutes to update)" if changed else ""))
+    return view_url
 
 
 # ---------------------------------------------------------------------------
@@ -1616,6 +1629,46 @@ def check_reports_token(token=None, label="GITHUB_REPORTS_TOKEN"):
     return {"token": "unknown", "message": f"GitHub answered HTTP {resp.status_code} when checking {label}."}
 
 
+def push_error(exc, repo, label="GITHUB_REPORTS_TOKEN"):
+    """(GitHub's HTTP status or None, text for the page) for a push that failed. label names the token."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status == 401:
+        return status, (f"GitHub rejected {label}: it has expired or been revoked (401). "
+                        "Create a new one at https://github.com/settings/tokens and replace it.")
+    if status in (403, 404):
+        return status, f"{label} can't write to {repo} (HTTP {status}). " + NO_WRITE_FIX
+    return status, f"{label} is set, but the push to GitHub failed: {exc}"
+
+
+class ShareError(Exception):
+    """A report can't be shared to the repo asked for. The message is text for the page."""
+
+
+def share_report(report_dir, name, repo, token):
+    """Commit a run's report folder to {name}/ ({year}/{folder}) in a fork of modelearth/reports, on its default
+    branch, to review on the fork's GitHub Pages. Only forks are accepted, so this never changes the live reports.
+    Returns {"repo", "pushed_to", "changed", "github_url", "view_url" (None without Pages), "pages_url" (where to
+    turn Pages on), "submit_url" (GitHub's form for a pull request to modelearth/reports)}."""
+    info = _github_call("GET", f"https://api.github.com/repos/{repo}", token)
+    source = info.get("source") or {}
+    if source.get("full_name", "").lower() != REPORTS_REPO:
+        raise ShareError(f"{repo} isn't a fork of {REPORTS_REPO}, so nothing was sent.")
+    repo, branch = info["full_name"], info["default_branch"]  # full_name: the current name of a renamed fork
+    files, _ = sync_files(report_dir)
+    if not files:
+        raise ShareError("This run's report folder has no files to send.")
+    changed = _commit_files(files, repo, token, f"Run Models report {name}", branch, name)
+    print(f"[SHARE] {len(files)} files -> https://github.com/{repo}/tree/{branch}/{name}")
+    return {
+        "repo": repo, "pushed_to": name, "changed": changed,
+        "github_url": f"https://github.com/{repo}/tree/{branch}/{name}",
+        "view_url": f"{pages_site(repo)}{name}/" if info.get("has_pages") else None,
+        "pages_url": f"https://github.com/{repo}/settings/pages",
+        "submit_url": f"https://github.com/{source['full_name']}/compare/{source['default_branch']}..."
+                      f"{repo.split('/')[0]}:{branch}?expand=1",
+    }
+
+
 def push_report(report_dir, upload, name=None, token=None, label="GITHUB_REPORTS_TOKEN"):
     """Push the report folder to the reports repo. upload: True (GITHUB_REPORTS_TOKEN required), False
     (don't), or "auto" (push when the token is available). Returns (uploaded_to or None, github status):
@@ -1636,14 +1689,7 @@ def push_report(report_dir, upload, name=None, token=None, label="GITHUB_REPORTS
         pushed = upload_reports(report_dir, repo=repo, year=year, subfolder=subfolder, token=token)
     except Exception as exc:
         print(f"  [WARN] GitHub push failed: {exc}")
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-        if status == 401:
-            message = (f"GitHub rejected {label}: it has expired or been revoked (401). "
-                       "Create a new one at https://github.com/settings/tokens and replace it.")
-        elif status in (403, 404):
-            message = f"{label} can't write to {repo} (HTTP {status}). " + NO_WRITE_FIX
-        else:
-            message = f"{label} is set, but the push to GitHub failed: {exc}"
+        status, message = push_error(exc, repo, label)
         return None, {"token": "invalid" if status == 401 else "available", "pushed_to": None, "message": message}
     view_url = f"{reports_site(repo)}{pushed}/"
     return pushed, {"token": "available", "pushed_to": pushed, "repo": repo, "view_url": view_url,
@@ -1778,7 +1824,7 @@ def run_pipeline(yaml_path, report_dir="report", upload=False, n_iter=None, smot
     if cv is not None:
         summary["cv"] = cv
     return summary
-    
+
 
 def main():
     parser = argparse.ArgumentParser(description="Run RealityStream models from a parameters.yaml",
@@ -1789,29 +1835,38 @@ def main():
     parser.add_argument("--report-dir", default="report", help="output folder (default: report)")
     parser.add_argument("--upload", action="store_true", help="push the report folder to modelearth/reports")
     parser.add_argument("--sync-only", action="store_true",
-                        help="bypass ML and sync --report-dir directly to GitHub")
-    parser.add_argument("--repo", help="target GitHub repo owner/name for --sync-only (e.g. Meet-Yash/project-branches)")
-    parser.add_argument("--branch", default="main", help="target branch name for --sync-only (default: main)")
-    parser.add_argument("--remote-dir", default="", help="subfolder path inside the branch (default: repo root)")
-    parser.add_argument("--message", help="custom commit message for --sync-only")
+                        help="push the --report-dir folder to --repo without running models")
+    parser.add_argument("--repo", help="with --sync-only (required): GitHub repo to push to, as owner/name, "
+                                       "such as your fork of modelearth/reports")
+    parser.add_argument("--remote-dir", help="with --sync-only: folder in the repo (default: its root)")
+    parser.add_argument("--message", help="with --sync-only: commit message")
     parser.add_argument("--n-iter", type=int, help="RandomizedSearchCV iterations for xgboost/mlp "
                                                    "(default: search.n_iter in the YAML, else 20)")
     parser.add_argument("--smote", choices=["0", "1"], help="0 = only without SMOTE, 1 = only with SMOTE (default: both)")
     args = parser.parse_args()
 
     if args.sync_only:
+        if not args.repo:
+            parser.error("--sync-only needs --repo owner/name")
         try:
-            sync_folder(
-                args.report_dir,
-                repo=args.repo,
-                branch=args.branch,
-                remote_dir=args.remote_dir,
-                message=args.message,
-            )
+            sync_folder(args.report_dir, args.repo, args.remote_dir or "", args.message)
         except MissingKey as exc:
             print(f"\n[KEY] {exc}")
             sys.exit(2)
+        except FileNotFoundError as exc:
+            print(f"\n[SYNC] {exc}")
+            sys.exit(2)
+        except requests.RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            print(f"\n[SYNC] The push to {args.repo} failed: {exc}")
+            if status in (401, 403, 404):
+                print("Check the repo's name, and that GITHUB_REPORTS_TOKEN hasn't expired and can write to it. "
+                      + NO_WRITE_FIX)
+            sys.exit(1)
         return
+    if args.repo or args.remote_dir or args.message:
+        # Without this, leaving out --sync-only would start a run, which empties the --report-dir folder
+        parser.error("--repo, --remote-dir and --message need --sync-only")
 
     smote = None if args.smote is None else args.smote == "1"
     try:

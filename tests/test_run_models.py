@@ -589,6 +589,143 @@ def test_upload_reports_sends_images_as_base64_blobs(tmp_path, monkeypatch):
     assert {"path": "2026/run-x/README.md", "mode": "100644", "type": "blob", "content": "# Report"} in tree
 
 
+class FakeGitHub:
+    """Answers the calls _commit_files makes. branches: {name: head sha}; tree: the sha a new tree gets; pages: has a website;
+    source: the repo it's a fork of."""
+
+    def __init__(self, branches, tree="new-tree", pages=True, source=None):
+        self.branches, self.tree, self.pages, self.source, self.sent = branches, tree, pages, source, []
+
+    def request(self, method, url, json=None, **kw):
+        self.sent.append((method, url.split("/repos/o/r")[1], json))
+        path, resp = self.sent[-1][1], rm.requests.Response()
+        resp.status_code, body = 200, {"sha": "blob"}
+        if path == "":
+            body = {"full_name": "o/r", "default_branch": "trunk", "has_pages": self.pages}
+            if self.source:
+                body["source"] = {"full_name": self.source, "default_branch": "main"}
+        elif path.startswith("/git/ref/heads/"):
+            sha = self.branches.get(path[len("/git/ref/heads/"):])
+            resp.status_code, body = (200, {"object": {"sha": sha}}) if sha else (404, {})
+        elif path.startswith("/git/commits/"):
+            body = {"tree": {"sha": "base-tree"}}
+        elif path == "/git/trees":
+            body = {"sha": self.tree}
+        elif path == "/git/commits":
+            body = {"sha": "new-commit"}
+        resp._content = rm.json.dumps(body).encode()
+        return resp
+
+    def writes(self):
+        return [(method, path) for method, path, _ in self.sent if method != "GET"]
+
+    def body(self, path):
+        return next(body for method, p, body in self.sent if p == path and method != "GET")
+
+
+def _sync_source(folder):
+    (folder / "img").mkdir(parents=True)
+    (folder / ".git").mkdir()
+    (folder / "scene.json").write_text("{}", encoding="utf-8")
+    (folder / "img" / "a.png").write_bytes(b"\x89PNG\xff")
+    for private in (".env", "docker.env", ".git/config"):
+        (folder / private).write_text("SECRET=1", encoding="utf-8")
+    outside = folder.parent / "outside.txt"
+    outside.write_text("private", encoding="utf-8")
+    (folder / "link.txt").symlink_to(outside)
+    return str(folder)
+
+
+def test_sync_folder_leaves_out_private_files_and_links_to_the_forks_site(tmp_path, monkeypatch, capsys):
+    github = FakeGitHub({"trunk": "head"})
+    monkeypatch.setattr(rm.requests, "request", github.request)
+    monkeypatch.setenv("GITHUB_REPORTS_SITE", "https://reports.example.org")  # The reports repo's, not this one's
+    url = rm.sync_folder(_sync_source(tmp_path / "src"), "o/r", remote_dir="/assets/", token="t")
+    assert url == "https://o.github.io/r/assets/"
+    assert [f["path"] for f in github.body("/git/trees")["tree"]] == ["assets/scene.json", "assets/img/a.png"]
+    out = capsys.readouterr().out
+    assert "Left out (hidden, .env or link): .git/, .env, docker.env, link.txt" in out
+    # Goes to the default branch, and never creates one
+    assert github.writes()[-1] == ("PATCH", "/git/refs/heads/trunk")
+    assert ("POST", "/git/refs") not in github.writes()
+
+
+def test_sync_folder_without_pages_says_how_to_turn_them_on(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(rm.requests, "request", FakeGitHub({"trunk": "head"}, pages=False).request)
+    assert rm.sync_folder(_sync_source(tmp_path / "src"), "o/r", token="t") == "https://github.com/o/r/tree/trunk"
+    assert "https://github.com/o/r/settings/pages" in capsys.readouterr().out
+
+
+def test_sync_folder_makes_no_commit_when_nothing_changed(tmp_path, monkeypatch, capsys):
+    github = FakeGitHub({"trunk": "head"}, tree="base-tree")
+    monkeypatch.setattr(rm.requests, "request", github.request)
+    assert rm.sync_folder(_sync_source(tmp_path / "src"), "o/r", token="t") == "https://o.github.io/r/"
+    assert github.writes() == [("POST", "/git/blobs"), ("POST", "/git/trees")]
+    assert "Already up to date" in capsys.readouterr().out
+
+
+def test_sync_folder_without_files_sends_nothing(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    github = FakeGitHub({"trunk": "head"})
+    monkeypatch.setattr(rm.requests, "request", github.request)
+    assert rm.sync_folder(str(tmp_path), "o/r", token="t") is None
+    assert github.sent == []
+
+
+def test_upload_reports_does_not_create_a_missing_branch(tmp_path, monkeypatch):
+    (tmp_path / "README.md").write_text("# Report", encoding="utf-8")
+    github = FakeGitHub({"trunk": "head"})
+    monkeypatch.setattr(rm.requests, "request", github.request)
+    with pytest.raises(rm.requests.HTTPError):
+        rm.upload_reports(str(tmp_path), repo="o/r", year="2026", subfolder="run-x", token="t")
+    assert github.writes() == []
+
+
+def test_sync_options_never_start_a_run(tmp_path, monkeypatch):
+    """A run empties --report-dir, so sync options without --sync-only (or it without --repo) must stop first."""
+    monkeypatch.setattr(rm, "run_pipeline", lambda *a, **k: pytest.fail("started a run"))
+    monkeypatch.setattr(rm, "sync_folder", lambda *a, **k: pytest.fail("pushed"))
+    for options in (["--repo", "o/r"], ["--remote-dir", "d"], ["--message", "m"], ["--sync-only"]):
+        monkeypatch.setattr(sys, "argv", ["run_models.py", "--report-dir", str(tmp_path), *options])
+        with pytest.raises(SystemExit) as stopped:
+            rm.main()
+        assert stopped.value.code == 2
+
+
+def test_sync_cli_explains_a_token_without_access(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(rm, "get_env", lambda name, default=None: "t")
+    monkeypatch.setattr(rm.requests, "request", FakeGitHub({}).request)
+    argv = ["run_models.py", "--sync-only", "--report-dir", _sync_source(tmp_path / "src"), "--repo", "o/r"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as stopped:
+        rm.main()
+    assert stopped.value.code == 1
+    assert "can write to it" in capsys.readouterr().out
+
+
+def test_share_report_goes_to_a_fork_only(tmp_path, monkeypatch):
+    source = _sync_source(tmp_path / "src")
+    github = FakeGitHub({"trunk": "head"}, source="ModelEarth/reports")
+    monkeypatch.setattr(rm.requests, "request", github.request)
+    shared = rm.share_report(source, "2026/run-x", "o/r", "t")
+    assert shared["view_url"] == "https://o.github.io/r/2026/run-x/" and shared["pushed_to"] == "2026/run-x"
+    assert shared["submit_url"] == "https://github.com/ModelEarth/reports/compare/main...o:trunk?expand=1"
+    assert [f["path"] for f in github.body("/git/trees")["tree"]] == ["2026/run-x/scene.json", "2026/run-x/img/a.png"]
+    assert github.writes()[-1] == ("PATCH", "/git/refs/heads/trunk")
+
+    # Without Pages there's no address to review at yet
+    monkeypatch.setattr(rm.requests, "request", FakeGitHub({"trunk": "head"}, pages=False, source="ModelEarth/reports").request)
+    assert rm.share_report(source, "2026/run-x", "o/r", "t")["view_url"] is None
+
+    # Not the original (no source), nor a fork of something else
+    for other in (None, "someone/else"):
+        github = FakeGitHub({"trunk": "head"}, source=other)
+        monkeypatch.setattr(rm.requests, "request", github.request)
+        with pytest.raises(rm.ShareError):
+            rm.share_report(source, "2026/run-x", "o/r", "t")
+        assert github.writes() == []
+
+
 def test_push_report_auto_without_token(tmp_path, monkeypatch):
     monkeypatch.setattr(rm, "get_env", lambda name, default=None: default)
     assert rm.push_report(str(tmp_path), "auto")[1]["token"] == "missing"

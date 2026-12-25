@@ -14,6 +14,7 @@
   realitystream/js/model-select.js (models and their details, from README.md) and
   realitystream/js/run-panel.js (Preview / Active modes, Team Passphrase, today's usage, SMOTE choice, Run button and results) and
   realitystream/js/model-params.js (Common Parameters: split, search and feature importance, and each model's hyperparameters in its details).
+  Only here: realitystream/js/share-panel.js (Share for review: sends a run's report to your fork of modelearth/reports).
 -->
 <script type="text/javascript" src="../../localsite/js/localsite.js?showheader=true"></script>
 <link rel="stylesheet" href="../css/param.css">
@@ -72,6 +73,9 @@ function redirectToMainPage() {
     <div id="rsRunControls"></div>
   </section>
 
+  <!-- Share for review: sends the run's report to the visitor's own fork, built by share-panel.js -->
+  <section class="rs-panel" id="rsShare"></section>
+
   <section class="rs-panel" id="rsResults"></section>
 
   <div id="readmeOutro"></div>
@@ -80,6 +84,7 @@ function redirectToMainPage() {
 <script src="../js/param-input.js"></script>
 <script src="../js/model-select.js"></script>
 <script src="../js/run-panel.js"></script>
+<script src="../js/share-panel.js"></script>
 <script src="../js/model-params.js"></script>
 <script>
 // Intro (back to RealityStream with the selected models) and Reports at the far right of the Run button.

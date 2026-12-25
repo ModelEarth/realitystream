@@ -2,7 +2,8 @@
 // Used by realitystream/models/ and the Cloud Run home page (realitystream/api/home.html).
 //
 // Runs go to the RealityStream Cloud Run API (api/main.py): this site when the page is served by
-// Cloud Run, otherwise RS_RUN_API below (or data-api on #rsRunControls). On localhost, the page uses the
+// Cloud Run, otherwise RS_RUN_API below (or data-api on #rsRunControls). On localhost or a name such as
+// cloudroot.localhost, the page uses the
 // local API at port 8080 when `python api/main.py` is running there, and ?api= in the page URL picks
 // another, for example ?api=https://realitystream-kwr4qrkopq-uc.a.run.app/ to run on Cloud Run.
 //
@@ -11,7 +12,8 @@
 // in the webroot's reports folder, and the link after the Run button opens it. With GITHUB_REPORTS_TOKEN
 // set, the same folder is pushed to GitHub modelearth/reports, and a line below the button says whether it was.
 // A GITHUB_REPORTS_TOKEN saved in this browser on the keys page (webroot keys/, #need=GITHUB_REPORTS_TOKEN)
-// is sent as header X-GitHub-Token and used in place of the service's, also without the Team Passphrase.
+// is sent as header X-GitHub-Token and used in place of the service's, also without the Team Passphrase. One that
+// can only write to the visitor's own fork isn't sent with runs: share-panel.js sends reports to the fork with it.
 // The YAML posted to /run is the text of #paramText pre, which param-input.js, model-select.js and
 // model-params.js keep up to date.
 //
@@ -23,6 +25,7 @@
 //
 // Events for model-params.js: rsModeChange (detail.mode, and detail.locked: true in Active mode without a
 // valid Team Passphrase) and rsParamError (detail.field and detail.message, when /run rejects a value in the YAML).
+// Event for share-panel.js: rsRunPanelChange, when a run starts or finishes, or the mode, token or service info changes.
 //
 // Containers (each optional except #rsRunControls):
 //   #rsMode         Preview / Active switch and the Team Passphrase field (created above #rsRunControls when missing),
@@ -52,7 +55,7 @@
   const KEYS_BASE = new URL('../../keys/', (document.currentScript && document.currentScript.src) || location.href).href;
 
   const $ = id => document.getElementById(id);
-  const onLocalhost = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+  const onLocalhost = /^((.+\.)?localhost|127\.0\.0\.1)$/.test(location.hostname); // Or such as cloudroot.localhost
 
   let localApi = ''; // The local API's address, when one answers on localhost (see ready)
 
@@ -71,7 +74,8 @@
   // (RSRunPanel.ready) before their first call to apiBase().
   const ready = (function detectLocalApi() {
     if (!onLocalhost || new URLSearchParams(location.search).get('api')) return Promise.resolve();
-    const base = `${location.protocol}//${location.hostname}:${LOCAL_API_PORT}/`;
+    const host = location.hostname === '127.0.0.1' ? location.hostname : 'localhost';
+    const base = `${location.protocol}//${host}:${LOCAL_API_PORT}/`;
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 1500);
     return fetch(base + 'health', { cache: 'no-store', signal: abort.signal })
@@ -351,6 +355,7 @@ a.rs-btn-shape { display:inline-block; text-decoration:none; }
     mode = value === 'active' ? 'active' : 'preview';
     try { localStorage.setItem(MODE_STORE, mode); } catch (e) {}
     applyKeyMode();
+    changed();
     const input = keyInputEl();
     if (mode === 'active' && keyNeeded() && input && input.offsetParent) input.focus();
   }
@@ -456,10 +461,20 @@ a.rs-btn-shape { display:inline-block; text-decoration:none; }
   // A token that won't push: shown in red
   const tokenNotViable = t => ['missing', 'invalid', 'no_access'].includes(t);
 
+  // This browser's token works but can't write to the reports repo, as when it's for the visitor's own fork.
+  // Runs go without it, and the Share for review section (share-panel.js) uses it.
+  const forkToken = () => !!tokenCheck && tokenCheck.source === 'browser' && tokenCheck.token === 'no_access' && !!$('rsShare');
+  const forkTokenHtml = () => `This browser's GitHub token can't write to ${reportsRepoLink()}. `
+    + 'If it\'s for your own fork, send reports there in Share for review, below.';
+  const changed = () => document.dispatchEvent(new CustomEvent('rsRunPanelChange'));
+
   // The repo runs are pushed to (GITHUB_REPORTS_REPO on the API), from the API's home JSON
   const reportsRepo = () => (info && info.reports_repo) || 'modelearth/reports';
   const reportsRepoLink = () => `<a href="https://github.com/${escapeHtml(reportsRepo())}" target="_blank" rel="noopener">${escapeHtml(reportsRepo())}</a>`;
   const START_LOCAL_API = 'To save output in your webroot, start the local API: <code>cd realitystream && python api/main.py</code>';
+
+  // A local API keeps runs only when the webroot has a reports folder (saves_locally)
+  const ADD_REPORTS_FOLDER = 'To keep each run\'s output, add a <code>reports</code> folder to your webroot (a clone of your reports fork) and restart it.';
 
   // A link to save GITHUB_REPORTS_TOKEN in this browser, on the keys page showing just that key
   const keysLink = () => `<br>Add it on the <a href="${escapeHtml(KEYS_BASE)}#need=GITHUB_REPORTS_TOKEN" target="_blank" rel="noopener">keys page</a>`
@@ -468,6 +483,7 @@ a.rs-btn-shape { display:inline-block; text-decoration:none; }
   // The GitHub token line after the Run button, before a run: GitHub's answer about the token
   // (GET /github-token), else whether it's set (the API's home JSON, on a service without that endpoint)
   function tokenStatusHtml() {
+    if (forkToken()) return forkTokenHtml();
     if (tokenCheck) return escapeHtml(tokenCheck.message) + (tokenNotViable(tokenCheck.token) ? keysLink() : '');
     if (!info) return '';
     if (info.github_token === undefined) {
@@ -508,14 +524,16 @@ a.rs-btn-shape { display:inline-block; text-decoration:none; }
     }
     none.hidden = !data || !!url;
     if (data && !url) {
-      none.innerHTML = 'No output folder: this run used the Cloud Run service, which keeps its output only by pushing it to GitHub.'
+      none.innerHTML = apiIsLocal() ? 'No output folder: your webroot has no reports folder. ' + ADD_REPORTS_FOLDER : 'No output folder: this run used the Cloud Run service, which keeps its output only by pushing it to GitHub.'
         + (onLocalhost ? ' ' + START_LOCAL_API : '');
     }
     const g = data && data.github;
     let warn = false;
     if (!data) {
       github.innerHTML = tokenStatusHtml();
-      warn = tokenCheck ? tokenNotViable(tokenCheck.token) : !!info && info.github_token === false;
+      warn = tokenCheck ? tokenNotViable(tokenCheck.token) && !forkToken() : !!info && info.github_token === false;
+    } else if (forkToken() && !(g && g.pushed_to)) {
+      github.innerHTML = forkTokenHtml();
     } else if (g && g.message) {
       const repo = escapeHtml(g.repo || reportsRepo());
       github.innerHTML = escapeHtml(g.message.replace(/ (View at|Pushed to) .*$/, ''))
@@ -528,6 +546,7 @@ a.rs-btn-shape { display:inline-block; text-decoration:none; }
     }
     github.hidden = !github.innerHTML;
     github.classList.toggle('rs-token-warning', warn);
+    changed();
   }
 
   // A report's "Rerun Report" button (localsite explore.js) opens this page with #customYamlUrl= (its parameters.yaml)
@@ -570,6 +589,7 @@ a.rs-btn-shape { display:inline-block; text-decoration:none; }
     if (!el || !info) return;
     el.innerHTML = info.saves_locally
       ? `Runs use your local API (${escapeHtml(apiBase())}), which saves each run's output in your webroot's <code>reports/{year}/{name}-{date-time}</code> folder.`
+      : apiIsLocal() ? `Runs use your local API (${escapeHtml(apiBase())}). ${ADD_REPORTS_FOLDER}`
       : 'Runs use the RealityStream Cloud Run service.' + (onLocalhost ? ' ' + START_LOCAL_API : '');
     // refreshUsage() runs again after each run, so keep showing that run's output
     if (!running) showOutput(lastRun);
@@ -659,7 +679,8 @@ a.rs-btn-shape { display:inline-block; text-decoration:none; }
     lastRun = null; // View Output stays hidden until this run's report is generated
     showOutput(null);
     try {
-      Object.assign(headers, githubHeader(await browserGithubToken()));
+      const token = await browserGithubToken();
+      if (!forkToken()) Object.assign(headers, githubHeader(token));
       const { status, data } = await postRun(url, { method: 'POST', headers, body: yaml },
         id => { runLabel = ` (run ${id.slice(0, 8)})`; });
       const resp = { ok: status >= 200 && status < 300, status };
@@ -858,7 +879,10 @@ a.rs-btn-shape { display:inline-block; text-decoration:none; }
     apply(layout);
   }
 
-  window.RSRunPanel = { refreshUsage, apiBase, ready, setMode, mode: () => mode, isLocked: () => lockedNow };
+  window.RSRunPanel = {
+    refreshUsage, apiBase, ready, setMode, mode: () => mode, isLocked: () => lockedNow,
+    lastRun: () => lastRun, info: () => info, browserGithubToken, keysUrl: KEYS_BASE, // For share-panel.js
+  };
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);

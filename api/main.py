@@ -19,6 +19,9 @@ RealityStream serverless API for Google Cloud Run: Flask wrapper around run_mode
                                title (a preset's name) starts the report folder's name
     GET  /run/<run_id>         a run's summary once it's done (as /run returns it), waiting up to 25 seconds,
                                else HTTP 202 with {"status": "running", "seconds"}; 404 for an unknown ID (kept 6 hours)
+    POST /share                JSON {"run_id", "repo"}: commits that run's report folder to your fork of
+                               modelearth/reports (repo: owner/name) with your token (header X-GitHub-Token, required),
+                               and returns its github.io address (view_url) and a pull request link (submit_url)
 
 Each run's report folder is named {year}/{name}-{date}T{time}, where name is the preset's title as a slug
 (?title=, or the preset's row in parameter-paths.csv), or "run". Run locally (not on Cloud Run), it's saved in
@@ -54,6 +57,8 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -167,15 +172,17 @@ class UsageStore:
 
 usage = UsageStore()
 
-# Pages that call this API from another site: realitystream/models/ on model.earth and the local webroot
-ALLOWED_ORIGINS = {"https://model.earth", "http://localhost:8887", "http://127.0.0.1:8887"}
+# Pages that call this API from another site: realitystream/models/ on model.earth and the local webroot, at any
+# local name and port (http://localhost:8887, http://cloudroot.localhost). Browsers keep *.localhost on the computer.
+ALLOWED_ORIGINS = {"https://model.earth"}
+LOCAL_ORIGIN = re.compile(r"http://(([a-z0-9-]+\.)*localhost|127\.0\.0\.1)(:\d+)?")
 
 
 @app.after_request
 def add_cors_headers(response):
-    """Allow model.earth and the local webroot (port 8887) to call this API."""
-    origin = request.headers.get("Origin")
-    if origin in ALLOWED_ORIGINS:
+    """Allow model.earth and local webroots to call this API."""
+    origin = request.headers.get("Origin", "")
+    if origin in ALLOWED_ORIGINS or LOCAL_ORIGIN.fullmatch(origin):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-API-Key, X-GitHub-Token, Authorization"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
@@ -237,6 +244,8 @@ ENDPOINTS = {
                  '?title= (a preset name, such as Eye Blinks) starts the report folder name: 2026/eye-blinks-{date-time}. '
                  'Without header X-API-Key: 1 model, once per day.',
     "GET /run/<run_id>": "A run's result once it's done (HTTP 202 while it runs)",
+    "POST /share": 'JSON {"run_id", "repo"}: sends that run\'s report to your fork of modelearth/reports (owner/name) '
+                   'with your GitHub token (header X-GitHub-Token), to review at its github.io address',
 }
 SOURCE_URL = "https://github.com/ModelEarth/realitystream/blob/main/api/main.py"
 
@@ -442,8 +451,11 @@ def run():
 
 
 # Runs by ID: {"started", "done" (threading.Event), "result" ((payload, HTTP status) once done)}.
+# "report_dir" and "report_name" are its report folder, for POST /share, and "temporary" is True when that folder
+# is ours to delete (Cloud Run, or no webroot reports folder).
 # Kept in memory for GET /run/<run_id>; --max-instances 1 sends every request to the same instance.
 RUNS_KEPT_SECONDS = 6 * 3600
+REPORTS_KEPT = 10  # Temporary report folders kept at once: on Cloud Run they use the instance's memory
 # A line sent this often while a streamed run works, so idle-connection timeouts on the way don't drop it.
 # The open request also keeps Cloud Run's CPU allocated (request-based billing) until the run ends.
 KEEPALIVE_SECONDS = 15
@@ -453,13 +465,24 @@ _runs = {}
 _runs_lock = threading.Lock()
 
 
+def drop_report(job):
+    """Delete a run's report folder if it's temporary, and forget it."""
+    folder = job.pop("report_dir", None)
+    if folder and job.get("temporary"):
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def start_run(target, *args):
-    """Run target(*args) -> (payload, status) in a thread, under a new run ID, and return the ID."""
+    """Run target(*args) -> (payload, status) in a thread, under a new run ID, and return the ID.
+    payload's "report" ({"report_dir", "report_name", "temporary"}) is kept with the run and not returned to callers."""
     run_id = uuid.uuid4().hex
     now = time.monotonic()
     with _runs_lock:
         for old in [k for k, v in _runs.items() if v["done"].is_set() and now - v["started"] > RUNS_KEPT_SECONDS]:
-            del _runs[old]
+            drop_report(_runs.pop(old))
+        temporary = [v for v in _runs.values() if v.get("temporary") and v.get("report_dir")]  # Oldest first
+        for job in temporary[:max(0, len(temporary) - REPORTS_KEPT + 1)]:
+            drop_report(job)
         _runs[run_id] = {"started": now, "done": threading.Event(), "result": None}
 
     def work():
@@ -467,6 +490,7 @@ def start_run(target, *args):
             payload, code = target(*args)
         except Exception as exc:
             payload, code = {"status": "error", "message": str(exc)}, 500
+        _runs[run_id].update(payload.pop("report", None) or {})
         _runs[run_id]["result"] = ({**payload, "run_id": run_id}, code)
         _runs[run_id]["done"].set()
 
@@ -484,18 +508,21 @@ def execute_run(yaml_body, preset, name, push, sent, smote, keyed, today):
             with open(yaml_path, "w", encoding="utf-8") as fh:
                 fh.write(yaml_body)
         started = time.monotonic()
+        local = saves_locally()
+        # A temporary folder outlives the run, so POST /share can send it (start_run deletes it later)
+        report_dir = (os.path.join(REPORTS_DIR, *name.split("/")) if local
+                      else tempfile.mkdtemp(prefix="realitystream_report_"))
+        finished = False
         try:
             from run_models import MissingKey, run_pipeline
 
-            local = saves_locally()
-            report_dir = os.path.join(REPORTS_DIR, *name.split("/")) if local else os.path.join(work, "report")
             try:
                 summary = run_pipeline(yaml_path, report_dir=report_dir, upload=push, smote=smote, name=name,
                                        token=sent or None,
                                        token_label=BROWSER_TOKEN_LABEL if sent else "GITHUB_REPORTS_TOKEN")
             except MissingKey as exc:
                 return {"status": "missing_key", "key": exc.name, "how_to_get_it": exc.how_to_get_it}, 400
-            summary.pop("report_dir", None)  # Not shown: on Cloud Run, a temporary folder removed after this request
+            summary.pop("report_dir", None)  # Not shown: on Cloud Run, a temporary folder
             summary["report_name"] = name
             summary["output_path"] = None
             if local:
@@ -505,10 +532,14 @@ def execute_run(yaml_body, preset, name, push, sent, smote, keyed, today):
                 summary["github"] = {"token": None, "pushed_to": None,
                                      "message": "Reports are pushed to GitHub only with the Team Passphrase "
                                                 "or a GITHUB_REPORTS_TOKEN saved in this browser."}
-            return {"status": "success", "keyed": keyed, **summary}, 200
+            finished = True
+            report = {"report_dir": report_dir, "report_name": name, "temporary": not local}
+            return {"status": "success", "keyed": keyed, **summary, "report": report}, 200
         except Exception as exc:
             return {"status": "error", "message": str(exc)}, 500
         finally:
+            if not finished and not local:
+                shutil.rmtree(report_dir, ignore_errors=True)
             usage.add_time(time.monotonic() - started, today)
 
 
@@ -527,6 +558,44 @@ def run_result(run_id):
                         "seconds": round(time.monotonic() - job["started"])}), 202
     payload, code = job["result"]
     return jsonify(payload), code
+
+
+# A GitHub repo as owner/name, so nothing else can reach the GitHub API address it goes into
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}")
+
+
+@app.route("/share", methods=["POST", "OPTIONS"])
+def share():
+    """Send a finished run's report folder to the caller's fork of modelearth/reports, to review on its GitHub
+    Pages. Always with the caller's own token (header X-GitHub-Token), never the service's."""
+    if request.method == "OPTIONS":
+        return "", 204
+    from run_models import ShareError, push_error, share_report
+
+    def refuse(code, message):
+        return jsonify({"status": "error", "message": message}), code
+
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    repo, run_id = str(body.get("repo") or ""), str(body.get("run_id") or "")
+    token = browser_github_token()
+    if not token:
+        return refuse(400, "Save a GitHub token for your fork on the keys page first.")
+    if not REPO_NAME.fullmatch(repo):
+        return refuse(400, "Name your fork as owner/name, such as useraccount/reports.")
+    job = _runs.get(run_id)
+    if job and not job["done"].is_set():
+        return refuse(409, "This run hasn't finished yet.")
+    folder = job and job.get("report_dir")
+    if not folder or not os.path.isdir(folder):
+        return refuse(404, "This run's report is no longer available here. Run the models again, then send it.")
+    try:
+        return jsonify({"status": "success", **share_report(folder, job["report_name"], repo, token)}), 200
+    except ShareError as exc:
+        return refuse(400, str(exc))
+    except Exception as exc:
+        print(f"  [WARN] Sharing to a fork failed: {exc}")
+        return refuse(502, push_error(exc, repo, "The GitHub token saved in this browser")[1])
 
 
 if __name__ == "__main__":
