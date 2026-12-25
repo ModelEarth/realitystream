@@ -360,21 +360,26 @@ def _sklearn_at_least(major, minor):
 
 def _lr_kwargs(values, cuml=False):
     """Logistic Regression arguments for the installed library. The YAML names a penalty (l2, l1, elasticnet,
-    none); scikit-learn 1.8 deprecated `penalty` (removed in 1.10) in favor of l1_ratio, with C=inf for none."""
+    none) and C. scikit-learn 1.8 deprecated `penalty` (removed in 1.10) in favor of l1_ratio, with C=inf for none,
+    and 1.10 deprecated C in favor of alpha, which is 1/C. params_used() turns them back into penalty and C."""
     values = dict(values)
     penalty = values.pop("penalty", None)
     if penalty == "elasticnet":
         values.setdefault("l1_ratio", model_params_schema()["hyperparameters"]["lr"]["l1_ratio"]["default"])
-    if penalty is None:
-        return values
     if cuml:
-        values["penalty"] = penalty
+        if penalty is not None:
+            values["penalty"] = penalty
+        return values
+    if penalty is None:
+        pass
     elif not _sklearn_at_least(1, 8):
         values["penalty"] = None if penalty == "none" else penalty
     elif penalty == "none":
         values.update(C=np.inf, l1_ratio=0.0)
     elif penalty in ("l1", "l2"):
         values["l1_ratio"] = 1.0 if penalty == "l1" else 0.0
+    if "C" in values and _sklearn_at_least(1, 10):
+        values["alpha"] = 1.0 / values.pop("C")  # 0 for C=inf
     return values
 
 
@@ -419,10 +424,14 @@ def params_used(key, model):
     used = {name: _json_value(current[name]) if current[name] is not None else spec.get("default")
             for name, spec in fields.items() if name in current and "only_with" not in spec}
     if key == "lr":
-        penalty = current.get("penalty")
-        if penalty == "deprecated":  # scikit-learn 1.8+: l1_ratio and C carry the penalty
+        C = current.get("C")
+        if C == "deprecated":  # scikit-learn 1.10+: alpha is 1/C (rounded, so C 0.3 doesn't show as 0.30000000000000004)
+            C = float(f"{1 / current['alpha']:.10g}") if current["alpha"] else np.inf
+            used["C"] = _json_value(C)
+        penalty = current.get("penalty", "deprecated")
+        if penalty == "deprecated":  # scikit-learn 1.8+ (no penalty at all in 1.10): l1_ratio and C carry it
             ratio = current.get("l1_ratio") or 0
-            penalty = ("none" if current.get("C") == np.inf else "l2" if ratio == 0
+            penalty = ("none" if C == np.inf else "l2" if ratio == 0
                        else "l1" if ratio == 1 else "elasticnet")
         elif penalty is None:
             penalty = "none"
@@ -770,8 +779,9 @@ def make_model(key, random_state=RANDOM_STATE):
             from cuml.linear_model import LogisticRegression
             return LogisticRegression(max_iter=1000, penalty="l2")
         from sklearn.linear_model import LogisticRegression
-        # L2 is the default penalty; scikit-learn 1.8 deprecated the penalty argument (see _lr_kwargs)
-        return LogisticRegression(max_iter=1000)
+        # L2 is the default penalty; scikit-learn 1.8 deprecated the penalty argument (see _lr_kwargs).
+        # The solver is named because 1.10 changed the default to "auto", which can pick a different one
+        return LogisticRegression(max_iter=1000, solver="lbfgs")
     if key == "svm":
         if gpu:
             from cuml.svm import SVC

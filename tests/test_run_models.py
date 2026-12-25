@@ -339,15 +339,37 @@ def test_validate_parameters_names_the_field():
         assert err.value.field == field, (params, err.value.field)
 
 
-def test_lr_kwargs_for_both_scikit_learn_apis(monkeypatch):
-    monkeypatch.setattr(rm, "_sklearn_at_least", lambda major, minor: True)   # 1.8+: no penalty argument
+def test_lr_kwargs_for_each_scikit_learn_api(monkeypatch):
+    def installed(*version):
+        monkeypatch.setattr(rm, "_sklearn_at_least", lambda major, minor: version >= (major, minor))
+
+    installed(1, 10)  # No penalty argument, and alpha (1/C) in place of C
+    assert rm._lr_kwargs({"penalty": "l1", "solver": "liblinear", "C": 0.5}) == {"solver": "liblinear", "l1_ratio": 1.0, "alpha": 2.0}
+    assert rm._lr_kwargs({"penalty": "none"}) == {"alpha": 0.0, "l1_ratio": 0.0}
+    assert rm._lr_kwargs({"C": 4.0}) == {"alpha": 0.25}
+    installed(1, 9)   # 1.8 and 1.9: no penalty argument
     assert rm._lr_kwargs({"penalty": "l1", "solver": "liblinear"}) == {"solver": "liblinear", "l1_ratio": 1.0}
     assert rm._lr_kwargs({"penalty": "none"}) == {"C": np.inf, "l1_ratio": 0.0}
     assert rm._lr_kwargs({"penalty": "elasticnet", "solver": "saga"}) == {"solver": "saga", "l1_ratio": 0.5}
-    monkeypatch.setattr(rm, "_sklearn_at_least", lambda major, minor: False)  # before 1.8
+    installed(1, 7)
     assert rm._lr_kwargs({"penalty": "l1"}) == {"penalty": "l1"}
     assert rm._lr_kwargs({"penalty": "none"}) == {"penalty": None}
     assert rm._lr_kwargs({"C": 2.0}) == {"C": 2.0}
+    installed(1, 10)  # cuML keeps penalty and C, whichever scikit-learn is installed
+    assert rm._lr_kwargs({"penalty": "l1", "C": 2.0}, cuml=True) == {"penalty": "l1", "C": 2.0}
+
+
+def test_lr_params_used_shows_the_settings_chosen():
+    """The report names the YAML's penalty and C, however the installed scikit-learn stores them."""
+    defaults = {"penalty": "l2", "solver": "lbfgs", "C": 1.0, "max_iter": 1000}
+    for chosen in ({}, {"C": 0.3}, {"penalty": "l1", "solver": "saga", "C": 7.0}, {"penalty": "none"},
+                   {"penalty": "elasticnet", "solver": "saga", "l1_ratio": 0.25}):
+        used = rm.params_used("lr", rm.apply_hyperparameters(rm.make_model("lr"), "lr", chosen))
+        want = {**defaults, **chosen}
+        if chosen.get("penalty") == "none":
+            del want["C"]
+        assert {name: used.get(name) for name in want} == want
+        assert ("C" in used) == ("C" in want)
 
 
 def test_hyperparameters_reach_the_estimator():
@@ -369,7 +391,7 @@ def test_lr_runs_without_penalty_deprecation_warning():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         results = rm.train_models(X[:90], y[:90], X[90:], y[90:], ["lr"], hyperparameters={"lr": {"penalty": "none"}})
-    assert not [w for w in caught if "penalty" in str(w.message)]
+    assert not [w for w in caught if "penalty" in str(w.message) or "'C' was deprecated" in str(w.message)]
     assert results[0]["params_used"]["penalty"] == "none" and "C" not in results[0]["params_used"]
 
 

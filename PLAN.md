@@ -89,7 +89,7 @@ hyperparameters:
 - Preview mode (the default, `js/run-panel.js`) lets anyone check any models and edit every field, with Run Models gray. Active mode shows the Team Passphrase field and greys out the rest until it's entered, then allows 2 models a run (`MODEL_LIMIT`; the page enforces it, not the service).
 - `/run` answers 403 to a YAML with these sections without the Team Passphrase. An invalid value gets 400 naming the field, which the page marks, opening that model's Details.
 - Results show each model's `params_used`.
-- Logistic Regression keeps a `penalty` choice. scikit-learn 1.8 deprecated that argument, so `run_models._lr_kwargs` translates it to `l1_ratio` and `C`.
+- Logistic Regression keeps a `penalty` choice. scikit-learn 1.8 deprecated that argument, so `run_models._lr_kwargs` translates it to `l1_ratio` and `C`, and from 1.10, which deprecated `C`, to `alpha` (1/C). Before raising the `<1.12` limit in `requirements.txt`, replace the `liblinear` solver choice, which 1.12 removes.
 
 Later:
 

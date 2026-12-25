@@ -3,7 +3,7 @@
 
 pyyaml>=6.0
 pandas>=2.0
-scikit-learn>=1.4
+scikit-learn>=1.4,<1.12  # 1.12 removes the liblinear solver, a Logistic Regression choice in api/model-params.yaml
 imbalanced-learn>=0.12
 xgboost>=2.0
 matplotlib>=3.8        # report charts (api/charts.py)
